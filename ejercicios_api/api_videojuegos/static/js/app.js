@@ -1,4 +1,41 @@
 (() => {
+  // Analítica anónima propia (sin cookies): ver /panel. Nunca bloquea la web.
+  const analyticsPage = document.body.classList.contains("theme-gamer") ? "modo-oscuro" : "inicio";
+  function track(tipo, detalle = "") {
+    try {
+      const body = JSON.stringify({ tipo, detalle: String(detalle).slice(0, 80), pagina: analyticsPage });
+      if (!navigator.sendBeacon?.("/api/eventos", new Blob([body], { type: "application/json" }))) {
+        fetch("/api/eventos", { method: "POST", body, headers: { "Content-Type": "application/json" }, keepalive: true }).catch(() => {});
+      }
+    } catch {
+      // Sin analítica la web funciona igual.
+    }
+  }
+  try {
+    navigator.sendBeacon?.("/api/eventos", new Blob([JSON.stringify({
+      tipo: "visita", pagina: analyticsPage, referrer: document.referrer,
+    })], { type: "application/json" }));
+  } catch {
+    // Igual que arriba.
+  }
+  // Tiempo con la página visible, enviado una vez al salir.
+  let visibleSince = document.visibilityState === "visible" ? Date.now() : 0;
+  let visibleMs = 0;
+  let durationSent = false;
+  function sendDuration() {
+    if (visibleSince) visibleMs += Date.now() - visibleSince;
+    visibleSince = 0;
+    if (!durationSent && visibleMs >= 1000) {
+      durationSent = true;
+      track("duracion", Math.round(visibleMs / 1000));
+    }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") sendDuration();
+    else visibleSince = Date.now();
+  });
+  window.addEventListener("pagehide", sendDuration);
+  let lastTrackedGame = "";
   const historyKey = "videojuegos-api-search-history";
   const favoritesKey = "videojuegos-api-favorites";
   const formatKey = "videojuegos-api-layout-format";
@@ -335,6 +372,7 @@
       favorites = favorites.filter((item) => item.id !== selectedGame.id);
       persistFavorites(`${selectedGame.titulo} se quitó de favoritos.`);
     } else {
+      track("favorito", selectedGame.id);
       favorites = [
         {
           id: selectedGame.id,
@@ -678,11 +716,32 @@
       openJson.href = url.toString();
     }
   });
-  yearSelect.addEventListener("change", () => form.requestSubmit());
-  categorySelect.addEventListener("change", () => form.requestSubmit());
-  genreSelect.addEventListener("change", () => form.requestSubmit());
-  scoreSelect.addEventListener("change", () => form.requestSubmit());
-  monthSelect.addEventListener("change", () => form.requestSubmit());
+  // Cada filtro cambiado se registra con un nombre legible para el panel.
+  function trackFilter(label, select) {
+    if (select.value) track("filtro", `${label}: ${select.selectedOptions[0].textContent.trim()}`);
+  }
+  yearSelect.addEventListener("change", () => {
+    trackFilter("Año", yearSelect);
+    form.requestSubmit();
+  });
+  categorySelect.addEventListener("change", () => {
+    trackFilter("Categoría", categorySelect);
+    form.requestSubmit();
+  });
+  genreSelect.addEventListener("change", () => {
+    trackFilter("Género", genreSelect);
+    form.requestSubmit();
+  });
+  scoreSelect.addEventListener("change", () => {
+    trackFilter("Nota", scoreSelect);
+    form.requestSubmit();
+  });
+  monthSelect.addEventListener("change", () => {
+    trackFilter("Mes", monthSelect);
+    form.requestSubmit();
+  });
+  orderSelect.addEventListener("change", () => trackFilter("Orden", orderSelect));
+  openJson.addEventListener("click", () => track("json", currentCollection ? currentCollection.coleccion : "busqueda"));
   document.querySelectorAll(".year-shortcut").forEach((button) => {
     button.addEventListener("click", () => {
       yearSelect.value = button.dataset.year;
@@ -704,6 +763,10 @@
     // El año guardado es siempre el del archivo del juego, aunque se haya
     // encontrado buscando en «Todos los años» o en una colección.
     const anio = gameYear(game);
+    if (game.id !== lastTrackedGame) {
+      lastTrackedGame = game.id;
+      track("ficha", game.id);
+    }
     selectionVersion += 1;
     selectedGame = game;
     selectedGameId = game.id;
@@ -815,6 +878,7 @@
 
   shareButton.addEventListener("click", async () => {
     if (!selectedGame) return;
+    track("compartir", selectedGame.id);
     const url = gameShareUrl(selectedGame);
     try {
       await navigator.clipboard.writeText(url);
@@ -848,6 +912,7 @@
           gameList.querySelectorAll(".game-card").forEach((card) => {
             card.setAttribute("aria-pressed", "false");
           });
+          track("parecido", similar.id);
           selectGame(similar, null);
           gameDetail.scrollIntoView({ behavior: "smooth", block: "start" });
         });
@@ -867,6 +932,8 @@
     selectionVersion += 1;
     const anio = yearSelect.value;
     const query = input.value.trim();
+    // Solo cuenta como búsqueda si la lanza la persona (botón o Intro), no al cambiar un filtro.
+    if (query && event.submitter) track("busqueda", query.toLocaleLowerCase("es"));
     let categoria = categorySelect.value;
     const mes = monthSelect.value;
     openJson.removeAttribute("href");
@@ -1009,7 +1076,10 @@
   }
 
   discoverChips.forEach((chip) => {
-    chip.addEventListener("click", () => loadCollection(chip.dataset.collection));
+    chip.addEventListener("click", () => {
+      track("coleccion", chip.textContent.trim());
+      loadCollection(chip.dataset.collection);
+    });
   });
   [discoverGenre, discoverYear].forEach((select) => {
     select.addEventListener("change", () => {

@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 venv/
 .env
+
+# Base de datos local de la analítica
+data/analitica.sqlite3

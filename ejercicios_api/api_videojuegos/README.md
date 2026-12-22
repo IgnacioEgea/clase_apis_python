@@ -101,6 +101,24 @@ a mano (en español y sin destripes) están en `data/resumenes.csv` (`id,resumen
 se aplican al cargar el catálogo, solo cuando el CSV del año no trae resumen.
 Así una nueva importación no los borra. Para añadir uno, basta con una línea nueva.
 
+## Panel de KPI (`/panel`)
+
+Panel privado con el uso de la web: visitantes, visitas, % de visitantes que
+interactúan, acciones por visitante, tiempo en la web, fichas abiertas, embudo de
+interacción, funciones más usadas, juegos más vistos, qué se busca, colecciones y
+filtros más usados, endpoints probados en `/api/docs`, origen, dispositivo y hora.
+Compara cada KPI con el periodo anterior (7, 30, 90 o 365 días) y permite
+exportar los eventos en CSV.
+
+- **Privacidad:** sin cookies ni almacenamiento en el navegador. Cada visitante se
+  identifica con un hash de IP + navegador que cambia cada día; no se guardan IP.
+  Los bots y las visitas del administrador con la sesión abierta no cuentan.
+- **Datos:** `POST /api/eventos` (lo llama el front con `navigator.sendBeacon`).
+  Se guardan en Postgres si existe `DATABASE_URL` (en producción, Neon) y si no, en
+  `data/analitica.sqlite3`. Los eventos de más de 400 días se borran solos.
+- **Variables de entorno:** `DATABASE_URL` (cadena de conexión de Neon) y
+  `PANEL_PASSWORD` (si falta, se usa `CLIENTES_PASSWORD`).
+
 ## Actualizar el catálogo
 
 ```bash

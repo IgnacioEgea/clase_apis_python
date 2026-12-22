@@ -1,6 +1,18 @@
 (() => {
   const MAX_ITEMS = 3;
 
+  // Analítica anónima propia (sin cookies): ver /panel.
+  function track(tipo, detalle = "", extra = {}) {
+    try {
+      navigator.sendBeacon?.("/api/eventos", new Blob([JSON.stringify({
+        tipo, detalle: String(detalle).slice(0, 80), pagina: "docs", ...extra,
+      })], { type: "application/json" }));
+    } catch {
+      // Sin analítica la documentación funciona igual.
+    }
+  }
+  track("visita", "", { referrer: document.referrer });
+
   // Las listas largas se recortan para que el ejemplo se lea de un vistazo.
   function shorten(value) {
     if (Array.isArray(value)) {
@@ -28,6 +40,7 @@
     const copyButton = example.querySelector(".doc-copy");
 
     tryButton?.addEventListener("click", async () => {
+      track("docs_probar", url.split("?")[0]);
       tryButton.disabled = true;
       status.textContent = "Consultando…";
       output.hidden = true;

@@ -3,23 +3,26 @@ import gzip
 import hashlib
 import hmac
 import html
+import io
 import json
 import logging
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import unicodedata
 from collections import Counter, OrderedDict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 from flask import (
     Flask,
@@ -1516,6 +1519,424 @@ def descargar_videojuegos_csv():
         as_attachment=True,
         download_name=path.name.removeprefix("videojuegos_"),
     )
+
+
+# ---------------------------------------------------------------------------
+# Analítica propia: registro anónimo de uso y panel de KPI
+# ---------------------------------------------------------------------------
+# Sin cookies ni almacenamiento en el navegador: cada visitante se identifica con
+# un hash de su IP y navegador que cambia cada día, así se pueden contar visitantes
+# únicos diarios sin poder seguir a nadie entre días ni guardar su IP.
+# En producción los eventos van a Postgres (DATABASE_URL, p. ej. Neon); en local y
+# en los tests, a un archivo SQLite.
+ZONA_HORARIA = ZoneInfo("Europe/Madrid")
+TIPOS_EVENTO: dict[str, str] = {
+    "visita": "Visitas a páginas",
+    "busqueda": "Búsquedas",
+    "filtro": "Filtros aplicados",
+    "coleccion": "Colecciones abiertas",
+    "ficha": "Fichas abiertas",
+    "parecido": "Clics en juegos parecidos",
+    "compartir": "Enlaces copiados",
+    "favorito": "Añadidos a favoritos",
+    "json": "JSON abiertos",
+    "docs_probar": "Ejemplos probados en /api/docs",
+    "duracion": "Duración de la visita",
+}
+# Eventos que no son interacción del usuario con la web.
+EVENTOS_PASIVOS = ("visita", "duracion")
+PAGINAS_ANALITICA = frozenset({"inicio", "modo-oscuro", "docs"})
+PATRON_BOT = re.compile(
+    r"bot|crawl|spider|slurp|preview|monitor|lighthouse|python-requests|curl|wget|go-http",
+    re.IGNORECASE,
+)
+MAX_EVENTOS_VISITANTE_DIA = 400
+DIAS_CONSERVACION = 400
+PERIODOS_PANEL = (7, 30, 90, 365)
+
+
+def ahora_local() -> datetime:
+    """Separado para que los tests puedan fijar el momento."""
+    return datetime.now(ZONA_HORARIA)
+
+
+class AlmacenEventos:
+    """Guarda y consulta eventos en SQLite o en Postgres con el mismo SQL."""
+
+    COLUMNAS = "creado, dia, hora, visitante, tipo, detalle, pagina, dispositivo, origen"
+
+    def __init__(self, url: str = "", ruta_sqlite: Path | None = None) -> None:
+        self.es_postgres = url.startswith(("postgres://", "postgresql://"))
+        self.url = url
+        self.ruta_sqlite = ruta_sqlite or BASE_DIR / "data" / "analitica.sqlite3"
+        self._candado = threading.Lock()
+        self._tabla_creada = False
+        self._ultima_limpieza = ""
+
+    @property
+    def descripcion(self) -> str:
+        return "Postgres" if self.es_postgres else f"SQLite ({self.ruta_sqlite.name})"
+
+    def _conectar(self):
+        if self.es_postgres:
+            import psycopg  # Solo hace falta en producción.
+
+            return psycopg.connect(self.url, autocommit=True, connect_timeout=5)
+        self.ruta_sqlite.parent.mkdir(parents=True, exist_ok=True)
+        conexion = sqlite3.connect(self.ruta_sqlite, timeout=5)
+        conexion.isolation_level = None  # autocommit, igual que en Postgres
+        return conexion
+
+    def _sql(self, consulta: str) -> str:
+        # Se escribe con "?" y se adapta al estilo de parámetros de psycopg.
+        return consulta.replace("?", "%s") if self.es_postgres else consulta
+
+    def ejecutar(self, consulta: str, parametros: tuple = ()) -> list[tuple]:
+        with self._candado:
+            conexion = self._conectar()
+            try:
+                if not self._tabla_creada:
+                    self._crear_tabla(conexion)
+                cursor = conexion.cursor()
+                cursor.execute(self._sql(consulta), parametros)
+                filas = cursor.fetchall() if cursor.description else []
+                cursor.close()
+                return [tuple(fila) for fila in filas]
+            finally:
+                conexion.close()
+
+    def _crear_tabla(self, conexion) -> None:
+        clave = "BIGSERIAL PRIMARY KEY" if self.es_postgres else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        cursor = conexion.cursor()
+        cursor.execute(
+            f"""CREATE TABLE IF NOT EXISTS eventos (
+                id {clave},
+                creado TEXT NOT NULL,
+                dia TEXT NOT NULL,
+                hora INTEGER NOT NULL,
+                visitante TEXT NOT NULL,
+                tipo TEXT NOT NULL,
+                detalle TEXT NOT NULL DEFAULT '',
+                pagina TEXT NOT NULL DEFAULT '',
+                dispositivo TEXT NOT NULL DEFAULT '',
+                origen TEXT NOT NULL DEFAULT ''
+            )"""
+        )
+        cursor.execute("CREATE INDEX IF NOT EXISTS eventos_dia ON eventos (dia)")
+        cursor.close()
+        self._tabla_creada = True
+
+    def guardar(self, evento: dict[str, object]) -> None:
+        self.ejecutar(
+            f"INSERT INTO eventos ({self.COLUMNAS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            tuple(evento[columna.strip()] for columna in self.COLUMNAS.split(",")),
+        )
+        # Una vez al día se borran los eventos antiguos para no llenar la base gratuita.
+        if self._ultima_limpieza != evento["dia"]:
+            self._ultima_limpieza = str(evento["dia"])
+            limite = (ahora_local().date() - timedelta(days=DIAS_CONSERVACION)).isoformat()
+            self.ejecutar("DELETE FROM eventos WHERE dia < ?", (limite,))
+
+
+def crear_almacen() -> AlmacenEventos:
+    url = os.environ.get("DATABASE_URL", "").strip()
+    ruta = os.environ.get("ANALITICA_SQLITE", "").strip()
+    return AlmacenEventos(url, Path(ruta) if ruta else None)
+
+
+ALMACEN_EVENTOS = crear_almacen()
+EVENTOS_POR_VISITANTE: Counter[str] = Counter()
+DIA_CONTADOR_EVENTOS = ""
+
+
+def ip_cliente() -> str:
+    # Render pone la IP real del visitante la primera en X-Forwarded-For.
+    reenviada = request.headers.get("X-Forwarded-For", "")
+    return reenviada.split(",")[0].strip() or (request.remote_addr or "")
+
+
+def id_visitante(dia: str) -> str:
+    clave = (os.environ.get("FLASK_SECRET_KEY") or app.secret_key).encode()
+    huella = f"{dia}|{ip_cliente()}|{request.headers.get('User-Agent', '')}"
+    return hmac.new(clave, huella.encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def tipo_dispositivo(agente: str) -> str:
+    if re.search(r"ipad|tablet", agente, re.IGNORECASE):
+        return "tablet"
+    if re.search(r"mobi|iphone|android", agente, re.IGNORECASE):
+        return "móvil"
+    return "escritorio"
+
+
+def origen_visita(referrer: str) -> str:
+    host = urlsplit(referrer).hostname or ""
+    host = host.removeprefix("www.")
+    if not host:
+        return "directo"
+    if host == (request.host.split(":")[0]).removeprefix("www."):
+        return "interno"
+    return host[:60]
+
+
+def limpiar_texto(valor: object, longitud: int = 80) -> str:
+    texto = re.sub(r"[\x00-\x1f\x7f]+", " ", str(valor or "")).strip()
+    return texto[:longitud]
+
+
+@app.route("/api/eventos", methods=["POST"])
+def registrar_evento():
+    """Recibe eventos de uso del front (navigator.sendBeacon). Siempre responde rápido."""
+    global DIA_CONTADOR_EVENTOS
+    if session.get("panel_authenticated"):
+        return "", 204  # Las visitas del propio administrador no cuentan.
+    agente = request.headers.get("User-Agent", "")
+    if not agente or PATRON_BOT.search(agente):
+        return "", 204
+    if (request.content_length or 0) > 2048:
+        return "", 413
+    datos = request.get_json(force=True, silent=True)
+    if not isinstance(datos, dict) or datos.get("tipo") not in TIPOS_EVENTO:
+        return jsonify({"error": "Evento no válido."}), 400
+    momento = ahora_local()
+    dia = momento.date().isoformat()
+    visitante = id_visitante(dia)
+    if DIA_CONTADOR_EVENTOS != dia:
+        DIA_CONTADOR_EVENTOS = dia
+        EVENTOS_POR_VISITANTE.clear()
+    EVENTOS_POR_VISITANTE[visitante] += 1
+    if EVENTOS_POR_VISITANTE[visitante] > MAX_EVENTOS_VISITANTE_DIA:
+        return "", 204  # Límite anti-abuso: se ignora sin avisar.
+    tipo = datos["tipo"]
+    detalle = limpiar_texto(datos.get("detalle"))
+    if tipo == "duracion":
+        segundos = int(detalle) if detalle.isdecimal() else 0
+        if not 1 <= segundos <= 3 * 3600:
+            return "", 204
+        detalle = str(segundos)
+    pagina = datos.get("pagina")
+    evento = {
+        "creado": momento.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S"),
+        "dia": dia,
+        "hora": momento.hour,
+        "visitante": visitante,
+        "tipo": tipo,
+        "detalle": detalle,
+        "pagina": pagina if pagina in PAGINAS_ANALITICA else "",
+        "dispositivo": tipo_dispositivo(agente),
+        "origen": origen_visita(str(datos.get("referrer", ""))) if tipo == "visita" else "",
+    }
+    try:
+        ALMACEN_EVENTOS.guardar(evento)
+    except Exception:
+        # La analítica nunca debe romper la web: si la base falla, se registra y sigue.
+        logger.exception("No se pudo guardar el evento de analítica")
+        return "", 204
+    return "", 202
+
+
+def contrasena_panel() -> str:
+    return os.environ.get("PANEL_PASSWORD") or os.environ.get("CLIENTES_PASSWORD") or ""
+
+
+@app.route("/panel", methods=["GET"])
+def pagina_panel():
+    csrf_token = session.setdefault("csrf_token", secrets.token_urlsafe(32))
+    plantilla = "panel.html" if session.get("panel_authenticated") else "panel_login.html"
+    response = make_response(render_template(
+        plantilla,
+        csrf_token=csrf_token,
+        periodos=PERIODOS_PANEL,
+        almacen=ALMACEN_EVENTOS.descripcion,
+        sin_base_permanente=not ALMACEN_EVENTOS.es_postgres,
+    ))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/panel/login", methods=["POST"])
+def iniciar_sesion_panel():
+    token_esperado = session.get("csrf_token", "")
+    if not token_esperado or not hmac.compare_digest(
+        request.form.get("csrf_token", ""), token_esperado
+    ):
+        session["csrf_token"] = secrets.token_urlsafe(32)
+        return render_template(
+            "panel_login.html", csrf_token=session["csrf_token"],
+            error="La sesión ha caducado. Vuelve a intentarlo.",
+        ), 400
+    configurada = contrasena_panel()
+    if not configurada:
+        return render_template(
+            "panel_login.html", csrf_token=token_esperado,
+            error="El panel no tiene contraseña configurada (PANEL_PASSWORD).",
+        ), 503
+    if not hmac.compare_digest(request.form.get("password", ""), configurada):
+        time.sleep(0.5)  # Frena los intentos por fuerza bruta.
+        return render_template(
+            "panel_login.html", csrf_token=token_esperado,
+            error="Contraseña incorrecta.",
+        ), 401
+    session.clear()
+    session["panel_authenticated"] = True
+    session["csrf_token"] = secrets.token_urlsafe(32)
+    return redirect(url_for("pagina_panel"))
+
+
+@app.route("/panel/logout", methods=["POST"])
+def cerrar_sesion_panel():
+    if hmac.compare_digest(
+        request.form.get("csrf_token", ""), session.get("csrf_token", "")
+    ):
+        session.clear()
+    return redirect(url_for("pagina_panel"))
+
+
+def periodo_panel() -> int | None:
+    texto = request.args.get("dias", "30").strip()
+    return int(texto) if texto.isdecimal() and int(texto) in PERIODOS_PANEL else None
+
+
+def porcentaje(parte: float, total: float) -> float:
+    return round(100 * parte / total, 1) if total else 0.0
+
+
+def resumen_periodo(visitas_dia: list[tuple], inicio: str, fin: str) -> dict[str, float]:
+    """KPI de un periodo a partir de filas (dia, visitante, visitas, interacciones, fichas)."""
+    filas = [fila for fila in visitas_dia if inicio <= fila[0] <= fin]
+    visitantes = len(filas)
+    interacciones = sum(fila[3] for fila in filas)
+    return {
+        "visitantes": visitantes,
+        "visitas": sum(fila[2] for fila in filas),
+        "interaccion": porcentaje(sum(1 for fila in filas if fila[3] > 0), visitantes),
+        "interacciones_por_visitante": round(interacciones / visitantes, 1) if visitantes else 0.0,
+        "fichas": sum(fila[4] for fila in filas),
+    }
+
+
+def construir_resumen(dias: int) -> dict[str, object]:
+    hoy_ = ahora_local().date()
+    inicio = (hoy_ - timedelta(days=dias - 1)).isoformat()
+    inicio_anterior = (hoy_ - timedelta(days=2 * dias - 1)).isoformat()
+    fin_anterior = (hoy_ - timedelta(days=dias)).isoformat()
+    fin = hoy_.isoformat()
+    pasivos = ", ".join(f"'{tipo}'" for tipo in EVENTOS_PASIVOS)
+    acciones = "('compartir', 'favorito', 'parecido', 'json')"
+    # Una fila por visitante y día (el hash cambia cada día): base de casi todos los KPI.
+    visitas_dia = ALMACEN_EVENTOS.ejecutar(
+        f"""SELECT dia, visitante,
+                SUM(CASE WHEN tipo = 'visita' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN tipo NOT IN ({pasivos}) THEN 1 ELSE 0 END),
+                SUM(CASE WHEN tipo = 'ficha' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN tipo IN ('busqueda', 'coleccion', 'filtro') THEN 1 ELSE 0 END),
+                SUM(CASE WHEN tipo IN {acciones} THEN 1 ELSE 0 END)
+            FROM eventos WHERE dia >= ? GROUP BY dia, visitante""",
+        (inicio_anterior,),
+    )
+    visitas_dia = [(fila[0], fila[1], *(int(valor or 0) for valor in fila[2:])) for fila in visitas_dia]
+    actual = resumen_periodo(visitas_dia, inicio, fin)
+    anterior = resumen_periodo(visitas_dia, inicio_anterior, fin_anterior)
+    del_periodo = [fila for fila in visitas_dia if fila[0] >= inicio]
+
+    duraciones = sorted(
+        int(fila[0]) for fila in ALMACEN_EVENTOS.ejecutar(
+            "SELECT detalle FROM eventos WHERE tipo = 'duracion' AND dia >= ?", (inicio,)
+        ) if str(fila[0]).isdecimal()
+    )
+    actual["duracion_mediana"] = duraciones[len(duraciones) // 2] if duraciones else 0
+
+    serie = {}
+    for indice in range(dias):
+        dia = (hoy_ - timedelta(days=dias - 1 - indice)).isoformat()
+        serie[dia] = {"dia": dia, "visitantes": 0, "visitas": 0}
+    for fila in del_periodo:
+        serie[fila[0]]["visitantes"] += 1
+        serie[fila[0]]["visitas"] += fila[2]
+
+    def agrupar(columna: str, condicion: str = "tipo = 'visita'") -> list[dict[str, object]]:
+        filas = ALMACEN_EVENTOS.ejecutar(
+            f"""SELECT {columna}, COUNT(*) AS total FROM eventos
+                WHERE dia >= ? AND {condicion}
+                GROUP BY {columna} ORDER BY total DESC, {columna}""",
+            (inicio,),
+        )
+        return [{"nombre": str(fila[0]), "total": int(fila[1])} for fila in filas]
+
+    funciones = [
+        {"tipo": fila["nombre"], "nombre": TIPOS_EVENTO.get(fila["nombre"], fila["nombre"]), "total": fila["total"]}
+        for fila in agrupar("tipo", f"tipo NOT IN ({pasivos})")
+    ]
+    tops = {}
+    for tipo in ("ficha", "busqueda", "coleccion", "filtro", "docs_probar"):
+        filas = agrupar("detalle", f"tipo = '{tipo}' AND detalle <> ''")[:10]
+        if tipo == "ficha":
+            for fila in filas:
+                juego = buscar_videojuego(fila["nombre"])
+                fila["id"] = fila["nombre"]
+                fila["nombre"] = juego["titulo"] if juego else fila["nombre"]
+        tops[tipo] = filas
+    horas = {fila["nombre"]: fila["total"] for fila in agrupar("hora")}
+
+    return {
+        "periodo": {"dias": dias, "desde": inicio, "hasta": fin},
+        "kpi": actual,
+        "kpi_anterior": anterior,
+        "serie": list(serie.values()),
+        "funciones": funciones,
+        "embudo": [
+            {"paso": "Entraron en la web", "total": len(del_periodo)},
+            {"paso": "Buscaron, filtraron o abrieron una colección", "total": sum(1 for f in del_periodo if f[5] > 0)},
+            {"paso": "Abrieron una ficha", "total": sum(1 for f in del_periodo if f[4] > 0)},
+            {"paso": "Compartieron, guardaron o siguieron explorando", "total": sum(1 for f in del_periodo if f[6] > 0)},
+        ],
+        "tops": tops,
+        "dispositivos": agrupar("dispositivo"),
+        "origenes": agrupar("origen")[:10],
+        "paginas": agrupar("pagina"),
+        "horas": [{"hora": hora, "total": horas.get(str(hora), 0)} for hora in range(24)],
+        "almacen": ALMACEN_EVENTOS.descripcion,
+    }
+
+
+@app.route("/api/panel/resumen", methods=["GET"])
+def obtener_resumen_panel():
+    if not session.get("panel_authenticated"):
+        return jsonify({"error": "Inicia sesión en /panel para ver los datos."}), 401
+    dias = periodo_panel()
+    if dias is None:
+        return jsonify({"error": f"El periodo debe ser uno de {PERIODOS_PANEL} días."}), 400
+    try:
+        resumen = construir_resumen(dias)
+    except Exception:
+        logger.exception("No se pudo calcular el resumen del panel")
+        return jsonify({"error": "No se pudo leer la base de datos de analítica."}), 503
+    response = jsonify(resumen)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/panel/eventos.csv", methods=["GET"])
+def exportar_eventos_panel():
+    """Eventos en bruto del periodo, para analizarlos en Python, Excel o Power BI."""
+    if not session.get("panel_authenticated"):
+        return jsonify({"error": "Inicia sesión en /panel para ver los datos."}), 401
+    dias = periodo_panel()
+    if dias is None:
+        return jsonify({"error": f"El periodo debe ser uno de {PERIODOS_PANEL} días."}), 400
+    inicio = (ahora_local().date() - timedelta(days=dias - 1)).isoformat()
+    filas = ALMACEN_EVENTOS.ejecutar(
+        f"SELECT {AlmacenEventos.COLUMNAS} FROM eventos WHERE dia >= ? ORDER BY creado",
+        (inicio,),
+    )
+    salida = io.StringIO()
+    escritor = csv.writer(salida)
+    escritor.writerow([columna.strip() for columna in AlmacenEventos.COLUMNAS.split(",")])
+    escritor.writerows(filas)
+    response = Response(salida.getvalue(), mimetype="text/csv; charset=utf-8")
+    response.headers["Content-Disposition"] = f'attachment; filename="eventos_{dias}_dias.csv"'
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 # ---------------------------------------------------------------------------

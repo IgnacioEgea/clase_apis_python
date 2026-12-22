@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <meta name="theme-color" content="#102b3f">
+    <title>Panel de KPI · Calendario PS5</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v=static_version) }}">
+    <script src="{{ url_for('static', filename='js/panel.js', v=static_version) }}" defer></script>
+  </head>
+  <body class="panel-page">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="{{ url_for('home') }}">
+          <span class="brand-mark" aria-hidden="true">KPI</span>
+          <span>Panel de KPI</span>
+        </a>
+        <nav class="topbar-actions" aria-label="Acciones del panel">
+          <a class="nav-link" href="{{ url_for('home') }}">Ver la web</a>
+          <a class="nav-link" id="export-csv" href="{{ url_for('exportar_eventos_panel', dias=30) }}">Exportar CSV</a>
+          <form method="post" action="{{ url_for('cerrar_sesion_panel') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="nav-link nav-link-primary" type="submit">Cerrar sesión</button>
+          </form>
+        </nav>
+      </div>
+    </header>
+
+    <main class="kpi-main">
+      <section class="kpi-header" aria-labelledby="kpi-title">
+        <div>
+          <p class="eyebrow">Uso de la web · solo tú puedes verlo</p>
+          <h1 id="kpi-title">¿Cómo se usa el Calendario PS5?</h1>
+          <p class="kpi-note" id="kpi-range" aria-live="polite">Cargando…</p>
+        </div>
+        <div class="kpi-periods" role="group" aria-label="Periodo">
+          {% for dias in periodos %}
+          <button type="button" data-days="{{ dias }}" aria-pressed="{{ 'true' if dias == 30 else 'false' }}">{{ dias }} días</button>
+          {% endfor %}
+        </div>
+      </section>
+
+      {% if sin_base_permanente %}
+      <p class="kpi-warning" role="note">
+        Los datos se guardan en {{ almacen }}, un archivo del servidor que Render borra al reiniciarse.
+        Configura <code>DATABASE_URL</code> con la base de Neon para que sean permanentes.
+      </p>
+      {% endif %}
+      <p class="kpi-warning" id="kpi-error" role="alert" hidden></p>
+
+      <section class="kpi-tiles" aria-label="Indicadores principales" id="kpi-tiles"></section>
+
+      <section class="panel kpi-card" aria-labelledby="trend-title">
+        <div class="kpi-card-head">
+          <h2 id="trend-title">Visitantes y visitas por día</h2>
+          <div class="kpi-legend" aria-hidden="true">
+            <span><i class="swatch swatch-1"></i>Visitantes</span>
+            <span><i class="swatch swatch-2"></i>Visitas</span>
+          </div>
+        </div>
+        <div class="kpi-chart" id="trend-chart"></div>
+        <details class="kpi-table-toggle">
+          <summary>Ver como tabla</summary>
+          <div class="kpi-table-wrap" id="trend-table"></div>
+        </details>
+      </section>
+
+      <div class="kpi-grid">
+        <section class="panel kpi-card" aria-labelledby="features-title">
+          <h2 id="features-title">Funciones más usadas</h2>
+          <p class="kpi-help">Número de veces que se ha usado cada función.</p>
+          <div id="features"></div>
+        </section>
+        <section class="panel kpi-card" aria-labelledby="funnel-title">
+          <h2 id="funnel-title">Embudo de interacción</h2>
+          <p class="kpi-help">Visitantes que llegan a cada paso (un visitante = una persona en un día).</p>
+          <div id="funnel"></div>
+        </section>
+      </div>
+
+      <div class="kpi-grid kpi-grid-3">
+        <section class="panel kpi-card" aria-labelledby="top-games-title">
+          <h2 id="top-games-title">Juegos más vistos</h2>
+          <div id="top-ficha"></div>
+        </section>
+        <section class="panel kpi-card" aria-labelledby="top-search-title">
+          <h2 id="top-search-title">Qué buscan</h2>
+          <div id="top-busqueda"></div>
+        </section>
+        <section class="panel kpi-card" aria-labelledby="top-collections-title">
+          <h2 id="top-collections-title">Colecciones más abiertas</h2>
+          <div id="top-coleccion"></div>
+        </section>
+        <section class="panel kpi-card" aria-labelledby="top-filters-title">
+          <h2 id="top-filters-title">Filtros más usados</h2>
+          <div id="top-filtro"></div>
+        </section>
+        <section class="panel kpi-card" aria-labelledby="top-docs-title">
+          <h2 id="top-docs-title">Endpoints probados en /api/docs</h2>
+          <div id="top-docs_probar"></div>
+        </section>
+        <section class="panel kpi-card" aria-labelledby="pages-title">
+          <h2 id="pages-title">Páginas visitadas</h2>
+          <div id="pages"></div>
+        </section>
+        <section class="panel kpi-card" aria-labelledby="sources-title">
+          <h2 id="sources-title">De dónde llegan</h2>
+          <div id="sources"></div>
+        </section>
+        <section class="panel kpi-card" aria-labelledby="devices-title">
+          <h2 id="devices-title">Dispositivo</h2>
+          <div id="devices"></div>
+        </section>
+        <section class="panel kpi-card" aria-labelledby="hours-title">
+          <h2 id="hours-title">Hora de las visitas</h2>
+          <p class="kpi-help">Hora de España.</p>
+          <div class="kpi-hours" id="hours"></div>
+        </section>
+      </div>
+
+      <p class="kpi-footnote">
+        Registro anónimo y sin cookies: cada visitante se identifica con un código que cambia cada día,
+        así que «visitantes» suma las personas distintas de cada día. No se guardan IP ni datos personales.
+        Los bots y tus propias visitas con la sesión abierta no cuentan. Datos en {{ almacen }}.
+      </p>
+    </main>
+  </body>
+</html>

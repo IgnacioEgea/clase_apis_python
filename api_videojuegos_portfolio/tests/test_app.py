@@ -104,8 +104,9 @@ class ApiVideojuegosTests(unittest.TestCase):
         self.assertNotIn(b"/portadas/", respuesta.data)
         self.assertIn(b"puntuacion_metacritic_criticos", respuesta.data)
         self.assertIn(b"puntuacion_hobbyconsolas", respuesta.data)
-        self.assertIn('categorySelect.addEventListener("change", () => form.requestSubmit())'.encode(), respuesta.data)
-        self.assertIn('monthSelect.addEventListener("change", () => form.requestSubmit())'.encode(), respuesta.data)
+        # Al cambiar un filtro se registra en la analítica y se relanza la búsqueda.
+        self.assertIn(b'trackFilter("Categor\xc3\xada", categorySelect);\n    form.requestSubmit();', respuesta.data)
+        self.assertIn(b'trackFilter("Mes", monthSelect);\n    form.requestSubmit();', respuesta.data)
         self.assertIn(b"data-year=", respuesta.data)
         self.assertIn(b"cover-dialog", respuesta.data)
         self.assertIn(b"coverDialog.showModal()", respuesta.data)
@@ -1115,7 +1116,10 @@ class ResumenesTests(unittest.TestCase):
 class DocumentacionTests(unittest.TestCase):
     """Página /api/docs y especificación /api/openapi.json."""
 
-    RUTAS_NO_PUBLICAS = {"/api/clientes", "/api/docs"}
+    RUTAS_NO_PUBLICAS = {
+        "/api/clientes", "/api/docs", "/api/eventos",
+        "/api/panel/resumen", "/api/panel/eventos.csv",
+    }
 
     def setUp(self):
         self.cliente = app.test_client()
@@ -1185,6 +1189,128 @@ class FiltroNotaTests(unittest.TestCase):
             with self.subTest(consulta=consulta):
                 respuesta = self.cliente.get(f"/api/videojuegos?anio=2024&{consulta}")
                 self.assertEqual(respuesta.status_code, 400)
+
+
+class AnaliticaTests(unittest.TestCase):
+    """Registro anónimo de eventos (/api/eventos) y panel de KPI (/panel)."""
+
+    NAVEGADOR = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131"
+    MOVIL = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Mobile/15E148 Safari"
+
+    def setUp(self):
+        import tempfile
+        self.carpeta = tempfile.TemporaryDirectory()
+        self.almacen = modulo_app.AlmacenEventos(
+            "", modulo_app.Path(self.carpeta.name) / "eventos.sqlite3"
+        )
+        self.parches = [
+            patch.object(modulo_app, "ALMACEN_EVENTOS", self.almacen),
+            patch.dict(os.environ, {"PANEL_PASSWORD": "clave-de-prueba"}),
+        ]
+        for parche in self.parches:
+            parche.start()
+        modulo_app.EVENTOS_POR_VISITANTE.clear()
+        self.cliente = app.test_client()
+
+    def tearDown(self):
+        for parche in reversed(self.parches):
+            parche.stop()
+        self.carpeta.cleanup()
+
+    def evento(self, tipo, detalle="", ip="10.0.0.1", agente=None, **extra):
+        return self.cliente.post(
+            "/api/eventos",
+            json={"tipo": tipo, "detalle": detalle, "pagina": "inicio", **extra},
+            headers={"User-Agent": agente or self.NAVEGADOR, "X-Forwarded-For": ip},
+        )
+
+    def entrar_al_panel(self):
+        html_login = self.cliente.get("/panel").get_data(as_text=True)
+        token = re.search(r'name="csrf_token" value="([^"]+)"', html_login).group(1)
+        return self.cliente.post(
+            "/panel/login", data={"csrf_token": token, "password": "clave-de-prueba"}
+        )
+
+    def test_guarda_eventos_sin_ip_ni_datos_personales(self):
+        self.assertEqual(self.evento("visita", referrer="https://www.linkedin.com/feed").status_code, 202)
+        fila = self.almacen.ejecutar(
+            "SELECT visitante, tipo, dispositivo, origen FROM eventos"
+        )[0]
+        self.assertEqual(fila[1:], ("visita", "escritorio", "linkedin.com"))
+        self.assertEqual(len(fila[0]), 16)
+        self.assertNotIn("10.0.0.1", fila[0])
+
+    def test_el_visitante_cambia_cada_dia(self):
+        ids = []
+        for dia in (1, 2):
+            momento = modulo_app.datetime(2026, 12, dia, 12, tzinfo=modulo_app.ZONA_HORARIA)
+            with patch.object(modulo_app, "ahora_local", return_value=momento):
+                self.evento("visita")
+        ids = [fila[0] for fila in self.almacen.ejecutar("SELECT visitante FROM eventos")]
+        self.assertEqual(len(set(ids)), 2)
+
+    def test_ignora_bots_eventos_raros_y_duraciones_imposibles(self):
+        self.assertEqual(self.evento("visita", agente="Googlebot/2.1").status_code, 204)
+        self.assertEqual(self.evento("inventado").status_code, 400)
+        self.assertEqual(self.evento("duracion", "999999").status_code, 204)
+        self.assertEqual(self.almacen.ejecutar("SELECT COUNT(*) FROM eventos")[0][0], 0)
+
+    def test_limita_eventos_por_visitante_y_dia(self):
+        with patch.object(modulo_app, "MAX_EVENTOS_VISITANTE_DIA", 3):
+            codigos = [self.evento("busqueda", "x").status_code for _ in range(5)]
+        self.assertEqual(codigos, [202, 202, 202, 204, 204])
+
+    def test_el_panel_pide_contrasena(self):
+        self.assertIn("Panel de KPI", self.cliente.get("/panel").get_data(as_text=True))
+        self.assertEqual(self.cliente.get("/api/panel/resumen").status_code, 401)
+        self.assertEqual(self.cliente.get("/api/panel/eventos.csv").status_code, 401)
+        html_login = self.cliente.get("/panel").get_data(as_text=True)
+        token = re.search(r'name="csrf_token" value="([^"]+)"', html_login).group(1)
+        with patch.object(modulo_app.time, "sleep"):
+            mala = self.cliente.post("/panel/login", data={"csrf_token": token, "password": "no"})
+        self.assertEqual(mala.status_code, 401)
+        self.assertEqual(self.entrar_al_panel().status_code, 302)
+        self.assertEqual(self.cliente.get("/api/panel/resumen").status_code, 200)
+
+    def test_las_visitas_del_administrador_no_cuentan(self):
+        self.entrar_al_panel()
+        self.assertEqual(self.evento("visita").status_code, 204)
+        self.assertEqual(self.almacen.ejecutar("SELECT COUNT(*) FROM eventos")[0][0], 0)
+
+    def test_resumen_calcula_kpi_embudo_y_rankings(self):
+        momento = modulo_app.datetime(2026, 12, 20, 18, tzinfo=modulo_app.ZONA_HORARIA)
+        with patch.object(modulo_app, "ahora_local", return_value=momento):
+            # Tres visitantes: uno solo entra, otro busca y abre una ficha, otro además comparte.
+            self.evento("visita", ip="1.1.1.1")
+            self.evento("visita", ip="2.2.2.2", agente=self.MOVIL)
+            self.evento("busqueda", "elden", ip="2.2.2.2", agente=self.MOVIL)
+            self.evento("ficha", "elden-ring", ip="2.2.2.2", agente=self.MOVIL)
+            self.evento("visita", ip="3.3.3.3")
+            self.evento("coleccion", "Juegos del año (GOTY)", ip="3.3.3.3")
+            self.evento("ficha", "elden-ring", ip="3.3.3.3")
+            self.evento("compartir", "elden-ring", ip="3.3.3.3")
+            self.evento("duracion", "120", ip="3.3.3.3")
+            self.entrar_al_panel()
+            datos = self.cliente.get("/api/panel/resumen?dias=7").get_json()
+        self.assertEqual(datos["kpi"]["visitantes"], 3)
+        self.assertEqual(datos["kpi"]["visitas"], 3)
+        self.assertEqual(datos["kpi"]["interaccion"], 66.7)
+        self.assertEqual(datos["kpi"]["duracion_mediana"], 120)
+        self.assertEqual([paso["total"] for paso in datos["embudo"]], [3, 2, 2, 1])
+        self.assertEqual(datos["tops"]["ficha"][0], {"nombre": "Elden Ring", "id": "elden-ring", "total": 2})
+        self.assertEqual(datos["funciones"][0]["tipo"], "ficha")
+        self.assertEqual({d["nombre"] for d in datos["dispositivos"]}, {"escritorio", "móvil"})
+        self.assertEqual(len(datos["serie"]), 7)
+        self.assertEqual(datos["serie"][-1]["visitantes"], 3)
+        self.assertEqual(datos["horas"][18]["total"], 3)
+
+    def test_exporta_csv_y_valida_el_periodo(self):
+        self.evento("visita")
+        self.entrar_al_panel()
+        csv_texto = self.cliente.get("/api/panel/eventos.csv?dias=7").get_data(as_text=True)
+        self.assertTrue(csv_texto.startswith("creado,dia,hora,visitante,tipo"))
+        self.assertEqual(len(csv_texto.strip().splitlines()), 2)
+        self.assertEqual(self.cliente.get("/api/panel/resumen?dias=5").status_code, 400)
 
 
 if __name__ == "__main__":
