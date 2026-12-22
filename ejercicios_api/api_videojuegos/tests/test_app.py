@@ -104,8 +104,9 @@ class ApiVideojuegosTests(unittest.TestCase):
         self.assertNotIn(b"/portadas/", respuesta.data)
         self.assertIn(b"puntuacion_metacritic_criticos", respuesta.data)
         self.assertIn(b"puntuacion_hobbyconsolas", respuesta.data)
-        self.assertIn('categorySelect.addEventListener("change", () => form.requestSubmit())'.encode(), respuesta.data)
-        self.assertIn('monthSelect.addEventListener("change", () => form.requestSubmit())'.encode(), respuesta.data)
+        # Al cambiar un filtro se registra en la analítica y se relanza la búsqueda.
+        self.assertIn(b'trackFilter("Categor\xc3\xada", categorySelect);\n    form.requestSubmit();', respuesta.data)
+        self.assertIn(b'trackFilter("Mes", monthSelect);\n    form.requestSubmit();', respuesta.data)
         self.assertIn(b"data-year=", respuesta.data)
         self.assertIn(b"cover-dialog", respuesta.data)
         self.assertIn(b"coverDialog.showModal()", respuesta.data)
@@ -1008,6 +1009,308 @@ class DescubrirTests(unittest.TestCase):
                 respuesta = self.cliente.get(f"/api/descubrir/goty?{consulta}")
                 self.assertEqual(respuesta.status_code, 400)
                 self.assertIn("error", respuesta.get_json())
+
+
+class MejorasBusquedaTests(unittest.TestCase):
+    """Búsqueda en todos los años, juegos parecidos y datos corregidos."""
+
+    def setUp(self):
+        self.cliente = app.test_client()
+
+    def test_buscar_en_todos_los_anios(self):
+        respuesta = self.cliente.get("/api/videojuegos?anio=todos&q=resident evil")
+        self.assertEqual(respuesta.status_code, 200)
+        anios = {juego["anio_salida"] for juego in respuesta.get_json()}
+        self.assertGreater(len(anios), 1)
+
+    def test_buscar_por_nombre_sin_anio_usa_todo_el_catalogo(self):
+        respuesta = self.cliente.get("/api/videojuegos?q=elden ring")
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertIn("Elden Ring", [j["titulo"] for j in respuesta.get_json()])
+        self.assertEqual(self.cliente.get("/api/videojuegos").status_code, 400)
+
+    def test_todos_los_anios_sin_filtros_devuelve_el_catalogo(self):
+        juegos = self.cliente.get("/api/videojuegos?anio=todos").get_json()
+        self.assertEqual(len(juegos), len(modulo_app.VIDEOJUEGOS_POR_ID))
+        self.assertEqual(juegos[-1]["anio_salida"], "")  # sin fecha, al final
+        categorias = self.cliente.get("/api/categorias?anio=todos").get_json()
+        self.assertGreater(len(categorias["categorias"]), 100)
+
+    def test_similares_priorizan_la_misma_saga(self):
+        datos = self.cliente.get("/api/videojuegos/elden-ring/similares").get_json()
+        self.assertEqual(datos["similares"][0]["titulo"], "Elden Ring Nightreign")
+        self.assertIn("misma saga", datos["similares"][0]["destacado"])
+        ids = [juego["id"] for juego in datos["similares"]]
+        self.assertNotIn("elden-ring", ids)
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_similares_de_una_expansion_empiezan_por_su_juego_base(self):
+        datos = self.cliente.get(
+            "/api/videojuegos/elden-ring-shadow-of-the-erdtree/similares"
+        ).get_json()
+        self.assertEqual(datos["similares"][0]["id"], "elden-ring")
+
+    def test_clave_saga_no_junta_marcas_distintas(self):
+        self.assertEqual(
+            modulo_app.clave_saga("EA Sports FC 26"),
+            modulo_app.clave_saga("EA Sports FC 25"),
+        )
+        self.assertNotEqual(
+            modulo_app.clave_saga("EA Sports FC 26"),
+            modulo_app.clave_saga("EA Sports PGA Tour"),
+        )
+        self.assertNotEqual(
+            modulo_app.clave_saga("The Last of Us Part I"),
+            modulo_app.clave_saga("The Last Faith"),
+        )
+
+    def test_similares_errores(self):
+        self.assertEqual(
+            self.cliente.get("/api/videojuegos/no-existe/similares").status_code, 404
+        )
+        self.assertEqual(
+            self.cliente.get("/api/videojuegos/elden-ring/similares?limite=0").status_code,
+            400,
+        )
+
+    def test_ninguna_categoria_arrastra_css_de_wikipedia(self):
+        for juego in modulo_app.VIDEOJUEGOS_POR_ID.values():
+            self.assertNotIn("mw-parser-output", juego["categoria"], juego["id"])
+
+    def test_casi_todos_los_juegos_tienen_genero(self):
+        sin_genero = [
+            juego["titulo"] for juego in modulo_app.VIDEOJUEGOS_POR_ID.values()
+            if not modulo_app.GENEROS_POR_JUEGO.get(juego["id"])
+        ]
+        self.assertLessEqual(len(sin_genero), 5, sin_genero)
+
+    def test_la_portada_ofrece_buscar_en_todos_los_anios(self):
+        html_portada = self.cliente.get("/").get_data(as_text=True)
+        self.assertIn('<option value="todos">Todos los años</option>', html_portada)
+        self.assertIn('id="similar-list"', html_portada)
+
+
+class ResumenesTests(unittest.TestCase):
+    """Resúmenes redactados a mano en data/resumenes.csv."""
+
+    def test_los_resumenes_apuntan_a_juegos_existentes(self):
+        resumenes = modulo_app.leer_resumenes()
+        self.assertGreater(len(resumenes), 150)
+        for videojuego_id, resumen in resumenes.items():
+            self.assertIn(videojuego_id, modulo_app.VIDEOJUEGOS_POR_ID)
+            self.assertLessEqual(len(resumen), 200, videojuego_id)
+
+    def test_la_api_devuelve_el_resumen_manual(self):
+        cliente = app.test_client()
+        juego = cliente.get("/api/videojuegos/baldur-s-gate-iii").get_json()
+        self.assertIn("Dungeons & Dragons", juego["resumen"])
+        anio = cliente.get("/api/videojuegos?anio=2023&q=baldur").get_json()
+        self.assertTrue(anio[0]["resumen"])
+
+    def test_un_resumen_del_csv_no_se_sobrescribe(self):
+        videojuego = {"id": "x", "resumen": "Original"}
+        modulo_app.con_resumen(videojuego, {"x": "Manual"})
+        self.assertEqual(videojuego["resumen"], "Original")
+
+
+class DocumentacionTests(unittest.TestCase):
+    """Página /api/docs y especificación /api/openapi.json."""
+
+    RUTAS_NO_PUBLICAS = {
+        "/api/clientes", "/api/docs", "/api/eventos",
+        "/api/panel/resumen", "/api/panel/eventos.csv",
+    }
+
+    def setUp(self):
+        self.cliente = app.test_client()
+
+    def test_todas_las_rutas_publicas_estan_documentadas(self):
+        documentadas = {endpoint.ruta for endpoint in modulo_app.ENDPOINTS}
+        for regla in app.url_map.iter_rules():
+            ruta = str(regla)
+            es_publica = ruta.startswith(("/api/", "/imagenes/")) or ruta.endswith(".csv")
+            if es_publica and ruta not in self.RUTAS_NO_PUBLICAS:
+                self.assertIn(ruta, documentadas, f"Falta documentar {ruta}")
+
+    def test_los_ejemplos_de_la_documentacion_funcionan(self):
+        with patch.object(modulo_app, "obtener_portada", return_value=None):
+            for endpoint in modulo_app.ENDPOINTS:
+                for ejemplo in endpoint.ejemplos:
+                    with self.subTest(ejemplo=ejemplo):
+                        self.assertEqual(self.cliente.get(ejemplo).status_code, 200)
+
+    def test_openapi_describe_las_mismas_rutas(self):
+        especificacion = self.cliente.get("/api/openapi.json").get_json()
+        self.assertEqual(especificacion["openapi"], "3.1.0")
+        self.assertEqual(len(especificacion["paths"]), len(modulo_app.ENDPOINTS))
+        similares = especificacion["paths"]["/api/videojuegos/{videojuego_id}/similares"]["get"]
+        nombres = [parametro["name"] for parametro in similares["parameters"]]
+        self.assertEqual(nombres, ["videojuego_id", "limite"])
+        self.assertIn("404", similares["responses"])
+
+    def test_la_pagina_de_documentacion_lista_cada_endpoint(self):
+        html_docs = self.cliente.get("/api/docs").get_data(as_text=True)
+        for endpoint in modulo_app.ENDPOINTS:
+            self.assertIn(f'id="{endpoint.ancla}"', html_docs)
+        self.assertIn("/api/docs", self.cliente.get("/").get_data(as_text=True))
+
+
+class FiltroNotaTests(unittest.TestCase):
+    """Filtros de género y nota mínima, y orden en /api/videojuegos."""
+
+    def setUp(self):
+        self.cliente = app.test_client()
+
+    def test_rpg_de_2024_con_mas_de_85_ordenados_por_nota(self):
+        juegos = self.cliente.get(
+            "/api/videojuegos?anio=2024&genero=rol&nota_min=85&orden=nota"
+        ).get_json()
+        self.assertTrue(juegos)
+        notas = [int(juego["puntuacion_metacritic_criticos"]) for juego in juegos]
+        self.assertTrue(all(nota >= 85 for nota in notas))
+        self.assertEqual(notas, sorted(notas, reverse=True))
+        for juego in juegos:
+            self.assertIn("rol", modulo_app.GENEROS_POR_JUEGO[juego["id"]])
+
+    def test_orden_por_titulo_y_por_defecto_por_fecha(self):
+        titulos = [j["titulo"] for j in self.cliente.get("/api/videojuegos?anio=2023&orden=titulo").get_json()]
+        self.assertEqual(titulos, sorted(titulos, key=modulo_app.normalizar_texto))
+        por_defecto = self.cliente.get("/api/videojuegos?anio=2023").get_json()
+        explicito = self.cliente.get("/api/videojuegos?anio=2023&orden=fecha").get_json()
+        self.assertEqual(por_defecto, explicito)
+
+    def test_orden_por_nota_deja_al_final_los_juegos_sin_nota(self):
+        juegos = self.cliente.get("/api/videojuegos?anio=2023&orden=nota").get_json()
+        tiene_nota = [bool(j["puntuacion_metacritic_criticos"]) for j in juegos]
+        self.assertEqual(tiene_nota, sorted(tiene_nota, reverse=True))
+
+    def test_parametros_no_validos(self):
+        for consulta in ("nota_min=101", "nota_min=abc", "genero=inventado", "orden=azar"):
+            with self.subTest(consulta=consulta):
+                respuesta = self.cliente.get(f"/api/videojuegos?anio=2024&{consulta}")
+                self.assertEqual(respuesta.status_code, 400)
+
+
+class AnaliticaTests(unittest.TestCase):
+    """Registro anónimo de eventos (/api/eventos) y panel de KPI (/panel)."""
+
+    NAVEGADOR = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131"
+    MOVIL = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Mobile/15E148 Safari"
+
+    def setUp(self):
+        import tempfile
+        self.carpeta = tempfile.TemporaryDirectory()
+        self.almacen = modulo_app.AlmacenEventos(
+            "", modulo_app.Path(self.carpeta.name) / "eventos.sqlite3"
+        )
+        self.parches = [
+            patch.object(modulo_app, "ALMACEN_EVENTOS", self.almacen),
+            patch.dict(os.environ, {"PANEL_PASSWORD": "clave-de-prueba"}),
+        ]
+        for parche in self.parches:
+            parche.start()
+        modulo_app.EVENTOS_POR_VISITANTE.clear()
+        self.cliente = app.test_client()
+
+    def tearDown(self):
+        for parche in reversed(self.parches):
+            parche.stop()
+        self.carpeta.cleanup()
+
+    def evento(self, tipo, detalle="", ip="10.0.0.1", agente=None, **extra):
+        return self.cliente.post(
+            "/api/eventos",
+            json={"tipo": tipo, "detalle": detalle, "pagina": "inicio", **extra},
+            headers={"User-Agent": agente or self.NAVEGADOR, "X-Forwarded-For": ip},
+        )
+
+    def entrar_al_panel(self):
+        html_login = self.cliente.get("/panel").get_data(as_text=True)
+        token = re.search(r'name="csrf_token" value="([^"]+)"', html_login).group(1)
+        return self.cliente.post(
+            "/panel/login", data={"csrf_token": token, "password": "clave-de-prueba"}
+        )
+
+    def test_guarda_eventos_sin_ip_ni_datos_personales(self):
+        self.assertEqual(self.evento("visita", referrer="https://www.linkedin.com/feed").status_code, 202)
+        fila = self.almacen.ejecutar(
+            "SELECT visitante, tipo, dispositivo, origen FROM eventos"
+        )[0]
+        self.assertEqual(fila[1:], ("visita", "escritorio", "linkedin.com"))
+        self.assertEqual(len(fila[0]), 16)
+        self.assertNotIn("10.0.0.1", fila[0])
+
+    def test_el_visitante_cambia_cada_dia(self):
+        ids = []
+        for dia in (1, 2):
+            momento = modulo_app.datetime(2026, 12, dia, 12, tzinfo=modulo_app.ZONA_HORARIA)
+            with patch.object(modulo_app, "ahora_local", return_value=momento):
+                self.evento("visita")
+        ids = [fila[0] for fila in self.almacen.ejecutar("SELECT visitante FROM eventos")]
+        self.assertEqual(len(set(ids)), 2)
+
+    def test_ignora_bots_eventos_raros_y_duraciones_imposibles(self):
+        self.assertEqual(self.evento("visita", agente="Googlebot/2.1").status_code, 204)
+        self.assertEqual(self.evento("inventado").status_code, 400)
+        self.assertEqual(self.evento("duracion", "999999").status_code, 204)
+        self.assertEqual(self.almacen.ejecutar("SELECT COUNT(*) FROM eventos")[0][0], 0)
+
+    def test_limita_eventos_por_visitante_y_dia(self):
+        with patch.object(modulo_app, "MAX_EVENTOS_VISITANTE_DIA", 3):
+            codigos = [self.evento("busqueda", "x").status_code for _ in range(5)]
+        self.assertEqual(codigos, [202, 202, 202, 204, 204])
+
+    def test_el_panel_pide_contrasena(self):
+        self.assertIn("Panel de KPI", self.cliente.get("/panel").get_data(as_text=True))
+        self.assertEqual(self.cliente.get("/api/panel/resumen").status_code, 401)
+        self.assertEqual(self.cliente.get("/api/panel/eventos.csv").status_code, 401)
+        html_login = self.cliente.get("/panel").get_data(as_text=True)
+        token = re.search(r'name="csrf_token" value="([^"]+)"', html_login).group(1)
+        with patch.object(modulo_app.time, "sleep"):
+            mala = self.cliente.post("/panel/login", data={"csrf_token": token, "password": "no"})
+        self.assertEqual(mala.status_code, 401)
+        self.assertEqual(self.entrar_al_panel().status_code, 302)
+        self.assertEqual(self.cliente.get("/api/panel/resumen").status_code, 200)
+
+    def test_las_visitas_del_administrador_no_cuentan(self):
+        self.entrar_al_panel()
+        self.assertEqual(self.evento("visita").status_code, 204)
+        self.assertEqual(self.almacen.ejecutar("SELECT COUNT(*) FROM eventos")[0][0], 0)
+
+    def test_resumen_calcula_kpi_embudo_y_rankings(self):
+        momento = modulo_app.datetime(2026, 12, 20, 18, tzinfo=modulo_app.ZONA_HORARIA)
+        with patch.object(modulo_app, "ahora_local", return_value=momento):
+            # Tres visitantes: uno solo entra, otro busca y abre una ficha, otro además comparte.
+            self.evento("visita", ip="1.1.1.1")
+            self.evento("visita", ip="2.2.2.2", agente=self.MOVIL)
+            self.evento("busqueda", "elden", ip="2.2.2.2", agente=self.MOVIL)
+            self.evento("ficha", "elden-ring", ip="2.2.2.2", agente=self.MOVIL)
+            self.evento("visita", ip="3.3.3.3")
+            self.evento("coleccion", "Juegos del año (GOTY)", ip="3.3.3.3")
+            self.evento("ficha", "elden-ring", ip="3.3.3.3")
+            self.evento("compartir", "elden-ring", ip="3.3.3.3")
+            self.evento("duracion", "120", ip="3.3.3.3")
+            self.entrar_al_panel()
+            datos = self.cliente.get("/api/panel/resumen?dias=7").get_json()
+        self.assertEqual(datos["kpi"]["visitantes"], 3)
+        self.assertEqual(datos["kpi"]["visitas"], 3)
+        self.assertEqual(datos["kpi"]["interaccion"], 66.7)
+        self.assertEqual(datos["kpi"]["duracion_mediana"], 120)
+        self.assertEqual([paso["total"] for paso in datos["embudo"]], [3, 2, 2, 1])
+        self.assertEqual(datos["tops"]["ficha"][0], {"nombre": "Elden Ring", "id": "elden-ring", "total": 2})
+        self.assertEqual(datos["funciones"][0]["tipo"], "ficha")
+        self.assertEqual({d["nombre"] for d in datos["dispositivos"]}, {"escritorio", "móvil"})
+        self.assertEqual(len(datos["serie"]), 7)
+        self.assertEqual(datos["serie"][-1]["visitantes"], 3)
+        self.assertEqual(datos["horas"][18]["total"], 3)
+
+    def test_exporta_csv_y_valida_el_periodo(self):
+        self.evento("visita")
+        self.entrar_al_panel()
+        csv_texto = self.cliente.get("/api/panel/eventos.csv?dias=7").get_data(as_text=True)
+        self.assertTrue(csv_texto.startswith("creado,dia,hora,visitante,tipo"))
+        self.assertEqual(len(csv_texto.strip().splitlines()), 2)
+        self.assertEqual(self.cliente.get("/api/panel/resumen?dias=5").status_code, 400)
 
 
 if __name__ == "__main__":
