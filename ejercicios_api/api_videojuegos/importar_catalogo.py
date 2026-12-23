@@ -1,7 +1,9 @@
 import csv
 import gzip
 import hashlib
+import io
 import json
+import os
 import re
 import unicodedata
 from collections import defaultdict
@@ -367,6 +369,34 @@ def load_existing_records() -> dict[str, dict[str, str]]:
     return existing
 
 
+# Campos de fecha que Wikipedia actualiza cuando un juego se retrasa o se anuncia.
+DATE_FIELDS = ("anio_salida", "fecha_salida", "estado")
+# Resumen de la última importación: juegos nuevos y fechas cambiadas.
+REPORT: dict[str, list] = {"nuevos": [], "fechas": []}
+
+
+def source_date_wins(game: dict[str, str], old: dict[str, str]) -> bool:
+    """Decide si la fecha nueva de Wikipedia sustituye a la que ya teníamos.
+
+    Antes siempre ganaba la fecha guardada, así que los retrasos y las fechas
+    anunciadas nunca llegaban a la web.
+    """
+    if not game.get("anio_salida"):
+        return False  # Wikipedia no trae fecha: se conserva la que había.
+    if not old.get("anio_salida"):
+        return True
+    fuente_fecha = old.get("fuente_fecha", "")
+    automatica = fuente_fecha in ("", LIST_URL) or "wikidata.org" in fuente_fecha
+    if not automatica:
+        return False  # Fecha revisada a mano en otra fuente (p. ej. PlayStation.com).
+    if old.get("fecha_salida") and not game.get("fecha_salida"):
+        return False  # No se cambia un día concreto por solo un año.
+    return (game.get("fecha_salida", ""), game["anio_salida"]) != (
+        old.get("fecha_salida", ""),
+        old["anio_salida"],
+    )
+
+
 def merge_existing(
     source_records: list[dict[str, str]],
     existing_records: dict[str, dict[str, str]],
@@ -374,6 +404,8 @@ def merge_existing(
 ) -> list[dict[str, str]]:
     merged: list[dict[str, str]] = []
     consumed: set[str] = set()
+    REPORT["nuevos"].clear()
+    REPORT["fechas"].clear()
     curated_by_title = {
         normalize(game["titulo"]): game for game in CURATED_ADDITIONS
     }
@@ -381,8 +413,13 @@ def merge_existing(
         key = normalize(game["titulo"])
         old = existing_records.get(key, {})
         consumed.add(key)
+        new_date = source_date_wins(game, old)
         for field in FIELDS:
             previous = old.get(field, "")
+            if field in DATE_FIELDS and new_date:
+                continue
+            if field == "fuente_fecha" and new_date:
+                continue
             if field == "plataforma" and game[field] == "PS5 · PS VR2" and previous == "PS5":
                 continue
             if field == "imagen_url" and previous.startswith(("/portadas/", "/imagenes/")):
@@ -392,11 +429,24 @@ def merge_existing(
         for field, value in curated_by_title.get(key, {}).items():
             if value:
                 game[field] = value
-        game["verificado_el"] = verified_date
-        for field, value in curated_by_title.get(key, {}).items():
-            if value:
-                game[field] = value
-        game["verificado_el"] = verified_date
+        if not old:
+            REPORT["nuevos"].append(game["titulo"])
+        elif (old.get("fecha_salida") or old.get("anio_salida")) != (
+            game.get("fecha_salida") or game.get("anio_salida")
+        ):
+            REPORT["fechas"].append((
+                game["titulo"],
+                old.get("fecha_salida") or old.get("anio_salida") or "sin fecha",
+                game.get("fecha_salida") or game.get("anio_salida") or "sin fecha",
+            ))
+        # Solo se marca como verificado hoy lo que ha cambiado: así una
+        # importación sin novedades no reescribe todos los archivos.
+        changed = not old or any(
+            game.get(field, "") != old.get(field, "")
+            for field in FIELDS
+            if field != "verificado_el"
+        )
+        game["verificado_el"] = verified_date if changed else old.get("verificado_el", "")
         merged.append(game)
 
     for key, old in existing_records.items():
@@ -444,17 +494,56 @@ def write_archives(records: list[dict[str, str]]) -> None:
             )
         )
         path = DATA_DIR / f"videojuegos_{year}.csv"
-        if year.isdecimal() and int(year) <= 2025:
-            with gzip.open(path.with_suffix(".csv.gz"), "wt", encoding="utf-8", newline="") as stream:
-                writer = csv.DictWriter(stream, fieldnames=FIELDS)
-                writer.writeheader()
-                writer.writerows(games)
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(games)
+        content = buffer.getvalue()
+        # Los años cerrados se guardan comprimidos; el resto, en CSV legible.
+        compressed = year.isdecimal() and int(year) <= 2025
+        target = path.with_suffix(".csv.gz") if compressed else path
+        if target.exists() and read_text(target) == content:
+            continue  # Sin cambios: no se toca el archivo (y git no ve diferencias).
+        if compressed:
+            # mtime=0 hace que el mismo contenido produzca siempre los mismos bytes.
+            with gzip.GzipFile(target, "wb", mtime=0) as raw:
+                raw.write(content.encode("utf-8"))
             path.unlink(missing_ok=True)
         else:
-            with path.open("w", encoding="utf-8", newline="") as stream:
-                writer = csv.DictWriter(stream, fieldnames=FIELDS)
-                writer.writeheader()
-                writer.writerows(games)
+            target.write_text(content, encoding="utf-8", newline="")
+            target.with_suffix(".csv.gz").unlink(missing_ok=True)
+
+    # Un año que se queda sin juegos (por ejemplo, todos retrasados) deja de existir.
+    for path in DATA_DIR.glob("videojuegos_*"):
+        year = path.name.removeprefix("videojuegos_").split(".")[0]
+        if year not in by_year:
+            path.unlink()
+
+
+def read_text(path: Path) -> str:
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8-sig", newline="") as stream:
+        return stream.read()
+
+
+def write_report(total: int) -> str:
+    """Resumen en Markdown de la importación (lo usa la tarea de GitHub Actions)."""
+    lines = [f"### Actualización del catálogo ({date.today().isoformat()})", ""]
+    lines.append(f"- Juegos en el catálogo: **{total}**")
+    lines.append(f"- Juegos nuevos: **{len(REPORT['nuevos'])}**")
+    lines.append(f"- Fechas cambiadas: **{len(REPORT['fechas'])}**")
+    if REPORT["nuevos"]:
+        lines += ["", "**Juegos nuevos**", ""]
+        lines += [f"- {title}" for title in sorted(REPORT["nuevos"])[:100]]
+    if REPORT["fechas"]:
+        lines += ["", "**Fechas cambiadas**", ""]
+        lines += [f"- {title}: {old} → {new}" for title, old, new in sorted(REPORT["fechas"])[:100]]
+    text = "\n".join(lines) + "\n"
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as summary:
+            summary.write(text)
+    return text
 
 
 def main() -> None:
@@ -492,7 +581,7 @@ def main() -> None:
     print(f"Registros de PS5: {len(ps5_records)}")
     print(f"Títulos distintos en las fuentes: {len(source_records)}")
     print(f"Registros totales escritos: {len(records)}")
-    print(f"Juegos Arknights: Endfield: {sum('arknights endfield' in normalize(g['titulo']) for g in records)}")
+    print(write_report(len(records)))
 
 
 if __name__ == "__main__":
