@@ -126,7 +126,18 @@ python importar_catalogo.py
 ```
 
 El importador consulta la lista pública de PS5 de Wikipedia y conserva los juegos
-añadidos a mano. Los datos del catálogo combinan la
+añadidos a mano. Si Wikipedia cambia la fecha de un juego (un retraso o una fecha
+anunciada), la nueva fecha sustituye a la guardada, salvo que esa fecha se revisara
+a mano en otra fuente. Las notas, resúmenes y portadas que ya había se conservan.
+
+**Actualización automática:** la tarea de GitHub Actions
+`.github/workflows/actualizar-catalogo.yml` ejecuta el importador los días 1 y 15
+de cada mes. Si hay juegos nuevos o fechas cambiadas y los tests pasan, guarda los
+cambios en `main` y Render publica la web actualizada. El resumen de cada ejecución
+(juegos nuevos y fechas cambiadas) aparece en la pestaña *Actions* de GitHub. También
+se puede lanzar a mano desde *Actions → Actualizar catálogo → Run workflow*.
+
+Los datos del catálogo combinan la
 [lista de juegos de PS5 de Wikipedia](https://en.wikipedia.org/wiki/List_of_PlayStation_5_games),
 los juegos de la [categoría de PS5 de Wikipedia](https://en.wikipedia.org/wiki/Category:PlayStation_5_games)
 que faltaban (con fecha de PS5, desarrollador y género de Wikidata) y fichas
