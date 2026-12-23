@@ -86,6 +86,22 @@ class ImportadorTests(unittest.TestCase):
             ic.write_archives([juego("Se Mueve", "2027-05-01")])
             self.assertEqual(sorted(a.name for a in Path(carpeta).iterdir()), ["videojuegos_2027.csv"])
 
+    def test_la_ficha_curada_no_pisa_lo_guardado(self):
+        curada = {"titulo": "Curado", "imagen_url": "https://i.3djuegos.com/vieja.jpg", "puntuacion_vandal": "8.5"}
+        guardado = juego("Curado", "2025-02-28", imagen_url="https://images.igdb.com/nueva.jpg")
+        with patch.object(ic, "CURATED_ADDITIONS", (curada,)):
+            resultado = self.combinar([juego("Curado", "2025-02-28")], [guardado])
+        self.assertEqual(resultado["Curado"]["imagen_url"], "https://images.igdb.com/nueva.jpg")
+        self.assertEqual(resultado["Curado"]["puntuacion_vandal"], "8.5")  # rellena huecos
+
+    def test_quita_las_llamadas_a_notas_del_titulo(self):
+        html_fila = (
+            '<table id="softwarelist"><tr><th>Star Wars: Battlefront Classic Collection [ c ]</th>'
+            + "<td>Shooter</td><td>Aspyr</td><td>Disney</td><td>2024</td><td>2024</td><td>March 14, 2024</td></tr></table>"
+        )
+        registros = ic.records_from_html(html_fila)
+        self.assertEqual(registros[0]["titulo"], "Star Wars: Battlefront Classic Collection")
+
     def test_el_resumen_lista_nuevos_y_fechas(self):
         self.combinar([juego("A", "2027-01-01"), juego("B", "2027-03-01")], [juego("B", "2026-12-01")])
         texto = ic.write_report(2)
