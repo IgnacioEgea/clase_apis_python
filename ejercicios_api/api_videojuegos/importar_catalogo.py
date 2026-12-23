@@ -289,7 +289,8 @@ def records_from_html(
     for row in parser.rows:
         if len(row) < 7 or row[0]["tag"] != "th":
             continue
-        title = str(row[0].get("value", "")).strip()
+        # Quita las llamadas a notas de Wikipedia al final del título ("[ c ]", "[12]").
+        title = re.sub(r"(?:\s*\[\s*[\w ]{1,4}\s*\])+$", "", str(row[0].get("value", ""))).strip()
         if not title or title.casefold() == "title":
             continue
 
@@ -426,8 +427,10 @@ def merge_existing(
                 continue
             if previous:
                 game[field] = previous
+        # Las fichas curadas a mano completan los huecos, pero no pisan lo que ya
+        # está guardado (por ejemplo, portadas mejores añadidas después).
         for field, value in curated_by_title.get(key, {}).items():
-            if value:
+            if value and (not old or not old.get(field)):
                 game[field] = value
         if not old:
             REPORT["nuevos"].append(game["titulo"])
@@ -546,6 +549,24 @@ def write_report(total: int) -> str:
     return text
 
 
+# Juegos retirados del catálogo a propósito (exclusivos de PS VR2).
+EXCLUDED_TITLES = frozenset({"zenith nexus", "zenith the last city"})
+
+
+def fetch_vr2_titles(headers: dict[str, str]) -> set[str]:
+    """Títulos de la lista de juegos de PS VR2 de Wikipedia, normalizados."""
+    try:
+        with urlopen(Request(VR2_API_URL, headers=headers), timeout=45) as response:
+            payload = json.load(response)
+    except (OSError, ValueError) as error:
+        print(f"Aviso: no se pudo leer la lista de PS VR2 ({error}); solo se usa la lista fija.")
+        return set()
+    records = records_from_html(
+        payload["parse"]["text"]["*"], list_url=VR2_LIST_URL, platform="PS VR2"
+    )
+    return {normalize(game["titulo"]) for game in records}
+
+
 def main() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     headers = {
@@ -570,8 +591,21 @@ def main() -> None:
             "no se reemplazaron los CSV."
         )
 
-    source_records = combine_source_records(ps5_records, [])
+    # Los juegos exclusivos de realidad virtual no se incluyen. Wikipedia los
+    # lista también en la tabla de PS5, así que se descartan los que aparecen en
+    # la lista de PS VR2 y no estaban ya en el catálogo (los juegos normales con
+    # modo VR opcional, como Gran Turismo 7, ya están y se conservan).
     existing = load_existing_records()
+    vr2_titles = fetch_vr2_titles(headers)
+    ps5_records = [
+        game for game in ps5_records
+        if normalize(game["titulo"]) in existing
+        or (
+            normalize(game["titulo"]) not in vr2_titles
+            and normalize(game["titulo"]) not in EXCLUDED_TITLES
+        )
+    ]
+    source_records = combine_source_records(ps5_records, [])
     records = merge_existing(
         source_records,
         existing,

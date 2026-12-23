@@ -885,8 +885,10 @@ class ApiVideojuegosTests(unittest.TestCase):
                 hosts.add(modulo_app.urlsplit(url).hostname)
         self.assertIn("image.api.playstation.com", hosts)
         self.assertIn("shared.akamai.steamstatic.com", hosts)
-        # Casi todo el catálogo tiene arte oficial; el resto usa la portada ilustrativa.
-        self.assertLess(sin_arte, 100)
+        # Casi todo el catálogo tiene arte oficial; el resto (sobre todo juegos recién
+        # importados) usa la portada ilustrativa. El límite es proporcional para que
+        # la actualización automática pueda añadir juegos nuevos.
+        self.assertLess(sin_arte, len(modulo_app.VIDEOJUEGOS_POR_ID) * 0.08)
 
     def test_portada_ilustrativa_es_vertical_y_estable(self):
         juego = {"titulo": "Juego <Prueba>", "categoria": "Puzzle · Casual", "anio_salida": "2024"}
